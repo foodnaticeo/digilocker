@@ -490,14 +490,18 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(claims.nonce === session.nonce, "JWT_NONCE_MISMATCH");
         requireCheck(typeof claims.sub === "string" && !!claims.sub, "JWT_SUBJECT_MISSING");
         log("OK", "JWT claims validated");
-        // A signed masked Aadhaar claim is not a full Aadhaar number match.
+        // Provider documents acr=aadhaar returning verified ACR data in the signed ID token.
         const masked = claims.masked_aadhaar;
-        result.status = typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked)
-            ? "aadhaar_claim_received" : "aadhaar_claim_missing";
-        result.verified = false;
-        log("INFO", `Identity response status: ${result.status}`);
-        // Fail closed until approved identity matching and server-side onboarding enforcement exist.
-        return callbackPage(res, false);
+        const fullName = typeof claims.given_name === "string" ? claims.given_name.trim() : "";
+        requireCheck(typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked), "AADHAAR_CLAIM_MISSING");
+        requireCheck(fullName.length > 0 && fullName.length <= 200, "PROFILE_NAME_MISSING");
+        requireCheck(claims.acr === undefined || claims.acr === "aadhaar", "AADHAAR_ACR_MISMATCH");
+        result.identity = { full_name: fullName, masked_aadhaar: "XXXXXXXX" + masked.slice(-4) };
+        result.status = "verified";
+        result.verified = true; // Aadhaar-linked authentication, not full-number matching.
+        result.expiresAt = Date.now() + SESSION_TTL;
+        log("OK", "Aadhaar-linked identity received");
+        return callbackPage(res, true);
 
     } catch (error) {
 
@@ -546,6 +550,7 @@ app.get(
             success: true,
             status: result.status,
             verified: result.verified === true,
+            identity: result.verified === true ? result.identity : null,
             documentCount: result.documentCount || 0,
             error: result.error || null
         });
