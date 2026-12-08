@@ -241,6 +241,13 @@ app.post("/digilocker/start", authenticate, (req, res) => {
 
     try {
 
+        let returnUrl = null;
+        if (typeof req.body?.returnUrl === "string") {
+            const candidate = new URL(req.body.returnUrl);
+            if (candidate.origin !== "https://cezoo.co.in" || candidate.username || candidate.password || candidate.pathname.startsWith("/digilocker/")) return res.status(400).json({success:false,error:"INVALID_RETURN_URL"});
+            candidate.searchParams.set("dl_return", "1");
+            returnUrl = candidate.href;
+        }
         const state = crypto.randomBytes(32)
             .toString("hex");
 
@@ -257,6 +264,7 @@ app.post("/digilocker/start", authenticate, (req, res) => {
 
         sessions.set(state, {
             sessionId,
+            returnUrl,
             uid: req.user.uid,
             verifier,
             nonce,
@@ -307,7 +315,8 @@ app.post("/digilocker/start", authenticate, (req, res) => {
 // CALLBACK RESPONSE
 // ==========================================
 
-function callbackPage(res, success) {
+function callbackPage(res, success, returnUrl) {
+    if (returnUrl) return res.redirect(303, returnUrl);
 
     const title = success
         ? "DigiLocker Connected"
@@ -362,7 +371,7 @@ app.get("/digilocker/callback", async (req, res) => {
     const result = results.get(session.sessionId);
 
     if (!result) {
-        return callbackPage(res, false);
+        return callbackPage(res, false, session.returnUrl);
     }
 
     if (error || typeof code !== "string" || !code) {
@@ -372,7 +381,7 @@ app.get("/digilocker/callback", async (req, res) => {
 
         log("WARNING", "Authorization denied or code missing");
 
-        return callbackPage(res, false);
+        return callbackPage(res, false, session.returnUrl);
     }
 
     try {
@@ -502,12 +511,12 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(claims.acr === undefined || claims.acr === "aadhaar", "AADHAAR_ACR_MISMATCH");
         const optional = key => typeof claims[key] === "string" && claims[key].trim() ? claims[key].trim().slice(0, 500) : null;
         result.identity = { full_name: fullName, masked_aadhaar: "XXXXXXXX" + masked.slice(-4), birthdate: optional("birthdate"), gender: optional("gender"), phone_number: optional("phone_number"), email: optional("email"), pan_number: optional("pan_number"), driving_licence: optional("driving_licence"), verified_at: new Date().toISOString() };
-        if (results.get(session.sessionId) !== result) return callbackPage(res, false);
+        if (results.get(session.sessionId) !== result) return callbackPage(res, false, session.returnUrl);
         result.status = "verified";
         result.verified = true; // Aadhaar-linked authentication, not full-number matching.
         result.expiresAt = Date.now() + SESSION_TTL;
         log("OK", "Aadhaar-linked identity received");
-        return callbackPage(res, true);
+        return callbackPage(res, true, session.returnUrl);
 
     } catch (error) {
 
@@ -524,7 +533,7 @@ app.get("/digilocker/callback", async (req, res) => {
         result.verified = false;
         result.error = details.code;
 
-        return callbackPage(res, false);
+        return callbackPage(res, false, session.returnUrl);
     }
 
 });
