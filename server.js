@@ -490,6 +490,10 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(claims.nonce === session.nonce, "JWT_NONCE_MISMATCH");
         requireCheck(typeof claims.sub === "string" && !!claims.sub, "JWT_SUBJECT_MISSING");
         log("OK", "JWT claims validated");
+        console.log(
+    "[DIGILOCKER] Available fields:",
+    Object.keys(claims)
+);
         // Provider documents acr=aadhaar returning verified ACR data in the signed ID token.
         const masked = claims.masked_aadhaar;
         const fullName = typeof claims.given_name === "string" ? claims.given_name.trim() : "";
