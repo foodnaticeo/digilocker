@@ -500,7 +500,9 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked), "AADHAAR_CLAIM_MISSING");
         requireCheck(fullName.length > 0 && fullName.length <= 200, "PROFILE_NAME_MISSING");
         requireCheck(claims.acr === undefined || claims.acr === "aadhaar", "AADHAAR_ACR_MISMATCH");
-        result.identity = { full_name: fullName, masked_aadhaar: "XXXXXXXX" + masked.slice(-4) };
+        const optional = key => typeof claims[key] === "string" && claims[key].trim() ? claims[key].trim().slice(0, 500) : null;
+        result.identity = { full_name: fullName, masked_aadhaar: "XXXXXXXX" + masked.slice(-4), birthdate: optional("birthdate"), gender: optional("gender"), phone_number: optional("phone_number"), email: optional("email"), pan_number: optional("pan_number"), driving_licence: optional("driving_licence"), verified_at: new Date().toISOString() };
+        if (results.get(session.sessionId) !== result) return callbackPage(res, false);
         result.status = "verified";
         result.verified = true; // Aadhaar-linked authentication, not full-number matching.
         result.expiresAt = Date.now() + SESSION_TTL;
@@ -565,6 +567,15 @@ app.get(
 // ==========================================
 // ROUTE NOT FOUND
 // ==========================================
+
+app.post("/digilocker/remove/:sessionId", authenticate, (req,res) => {
+    const id = req.params.sessionId;
+    const result = results.get(id);
+    if (result && result.uid !== req.user.uid) return res.sendStatus(403);
+    if (result) results.delete(id);
+    for (const [state, session] of sessions) if (session.sessionId === id && session.uid === req.user.uid) sessions.delete(state);
+    res.json({success:true});
+});
 
 app.use((req, res) => {
 
