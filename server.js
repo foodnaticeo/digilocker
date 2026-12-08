@@ -449,8 +449,10 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(parts.length === 3 && parts.every(p => /^[A-Za-z0-9_-]+$/.test(p)), "INVALID_JWT_FORMAT");
         const header = parsePart(parts[0], "INVALID_JWT_HEADER");
         requireCheck(header.alg === "RS256", "JWT_ALGORITHM_UNSUPPORTED");
-        requireCheck(header.kid === undefined || (typeof header.kid === "string" && header.kid.length > 0), "JWT_KID_INVALID");
-        if (header.kid === undefined) log("INFO", "JWT kid absent; checking compatible JWKS keys");
+        const kidAbsent = header.kid == null || header.kid === "";
+        requireCheck(kidAbsent || (typeof header.kid === "string" && header.kid.trim().length > 0), "JWT_KID_INVALID");
+        log("INFO", `JWT kid classification: ${header.kid === null ? "null" : header.kid === undefined ? "absent" : header.kid === "" ? "empty" : typeof header.kid}`);
+        if (kidAbsent) log("INFO", "JWT kid unavailable; checking compatible JWKS keys");
         requireCheck(header.crit === undefined && header.b64 !== false, "JWT_HEADER_UNSUPPORTED");
         log("OK", "JWT header validated");
         requireCheck(new URL(JWKS_URL).protocol === "https:", "JWKS_HTTPS_REQUIRED");
@@ -462,7 +464,7 @@ app.get("/digilocker/callback", async (req, res) => {
             (!k.use || k.use === "sig") &&
             (!k.alg || k.alg === "RS256") &&
             (k.key_ops === undefined || (Array.isArray(k.key_ops) && k.key_ops.includes("verify"))) &&
-            (header.kid === undefined || k.kid === header.kid)
+            (kidAbsent || k.kid === header.kid)
         );
         log("INFO", `Compatible signing keys: ${candidates.length}`);
         requireCheck(candidates.length > 0, "JWT_SIGNING_KEY_NOT_FOUND");
