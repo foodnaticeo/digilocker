@@ -43,7 +43,7 @@ function log(type, message) {
 }
 
 function safeError(error) {
-    const code = error.response?.data?.error || error.code;
+    const code = error.code || error.response?.data?.error;
 
     return {
         status: error.response?.status || null,
@@ -423,30 +423,62 @@ app.get("/digilocker/callback", async (req, res) => {
             config
         );
 
+        log("OK", "Token endpoint responded successfully");
         const idToken = tokenResponse.data?.id_token;
-        if (typeof idToken !== "string") {
-            result.status = "id_token_missing";
-            return callbackPage(res, false);
+        function requireCheck(condition, code) {
+            if (!condition) {
+                const err = new Error(code);
+                err.code = code;
+                throw err;
+            }
         }
+        function parsePart(part, code) {
+            try {
+                const value = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+                requireCheck(value && typeof value === "object" && !Array.isArray(value), code);
+                return value;
+            } catch (_) {
+                requireCheck(false, code);
+            }
+        }
+        requireCheck(typeof idToken === "string" && idToken.length > 0, "ID_TOKEN_MISSING");
         log("INFO", "Validating ID token signature and claims");
         const parts = idToken.split(".");
-        if (parts.length !== 3) throw new Error("Invalid JWT");
-        const header = JSON.parse(Buffer.from(parts[0], "base64url"));
-        if (header.alg !== "RS256" || typeof header.kid !== "string") {
-            throw new Error("Unsupported JWT header");
-        }
-        if (new URL(JWKS_URL).protocol !== "https:") throw new Error("HTTPS required");
+        log("INFO", `ID token segment count: ${parts.length}`);
+        requireCheck(parts.length !== 5, "ENCRYPTED_ID_TOKEN_UNSUPPORTED");
+        requireCheck(parts.length === 3 && parts.every(p => /^[A-Za-z0-9_-]+$/.test(p)), "INVALID_JWT_FORMAT");
+        const header = parsePart(parts[0], "INVALID_JWT_HEADER");
+        requireCheck(header.alg === "RS256", "JWT_ALGORITHM_UNSUPPORTED");
+        requireCheck(typeof header.kid === "string" && header.kid.length > 0, "JWT_KID_MISSING");
+        requireCheck(header.crit === undefined && header.b64 !== false, "JWT_HEADER_UNSUPPORTED");
+        log("OK", "JWT header validated");
+        requireCheck(new URL(JWKS_URL).protocol === "https:", "JWKS_HTTPS_REQUIRED");
+        log("INFO", "Fetching JWKS signing keys");
         const jwks = await axios.get(JWKS_URL, { timeout: 10000, maxRedirects: 0 });
-        const key = jwks.data?.keys?.find(k => k.kid === header.kid && k.kty === "RSA" && (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256"));
-        if (!key) throw new Error("Signing key missing");
-        const valid = crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), crypto.createPublicKey({key, format: "jwk"}), Buffer.from(parts[2], "base64url"));
-        if (!valid) throw new Error("Invalid signature");
-        const claims = JSON.parse(Buffer.from(parts[1], "base64url"));
+        requireCheck(Array.isArray(jwks.data?.keys), "JWKS_INVALID_RESPONSE");
+        const key = jwks.data.keys.find(k => k.kid === header.kid && k.kty === "RSA" && (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256"));
+        requireCheck(!!key, "JWT_SIGNING_KEY_NOT_FOUND");
+        let valid;
+        try {
+            valid = crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), crypto.createPublicKey({key, format: "jwk"}), Buffer.from(parts[2], "base64url"));
+        } catch (_) {
+            requireCheck(false, "JWT_SIGNATURE_CHECK_ERROR");
+        }
+        requireCheck(valid, "JWT_SIGNATURE_INVALID");
+        log("OK", "JWT signature validated");
+        const claims = parsePart(parts[1], "INVALID_JWT_PAYLOAD");
         const now = Math.floor(Date.now() / 1000);
         const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-        if (claims.iss !== ISSUER || !audiences.includes(CLIENT_ID) || (audiences.length > 1 && claims.azp !== CLIENT_ID) || (claims.azp && claims.azp !== CLIENT_ID) || !Number.isFinite(claims.exp) || claims.exp <= now || !Number.isFinite(claims.iat) || claims.iat > now + 60 || (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) || claims.nonce !== session.nonce || typeof claims.sub !== "string" || !claims.sub) {
-            throw new Error("Invalid ID token claims");
-        }
+        requireCheck(claims.iss === ISSUER, "JWT_ISSUER_MISMATCH");
+        requireCheck(audiences.includes(CLIENT_ID), "JWT_AUDIENCE_MISMATCH");
+        requireCheck(!(audiences.length > 1 && claims.azp !== CLIENT_ID) && !(claims.azp && claims.azp !== CLIENT_ID), "JWT_AZP_MISMATCH");
+        requireCheck(Number.isFinite(claims.exp) && claims.exp > now, "JWT_EXPIRY_INVALID");
+        requireCheck(Number.isFinite(claims.iat) && claims.iat <= now + 60, "JWT_IAT_INVALID");
+        requireCheck(claims.nbf === undefined || (Number.isFinite(claims.nbf) && claims.nbf <= now), "JWT_NBF_INVALID");
+        requireCheck(typeof claims.nonce === "string", "JWT_NONCE_MISSING");
+        requireCheck(claims.nonce === session.nonce, "JWT_NONCE_MISMATCH");
+        requireCheck(typeof claims.sub === "string" && !!claims.sub, "JWT_SUBJECT_MISSING");
+        log("OK", "JWT claims validated");
         // A signed masked Aadhaar claim is not a full Aadhaar number match.
         const masked = claims.masked_aadhaar;
         result.status = typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked)
