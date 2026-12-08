@@ -449,21 +449,30 @@ app.get("/digilocker/callback", async (req, res) => {
         requireCheck(parts.length === 3 && parts.every(p => /^[A-Za-z0-9_-]+$/.test(p)), "INVALID_JWT_FORMAT");
         const header = parsePart(parts[0], "INVALID_JWT_HEADER");
         requireCheck(header.alg === "RS256", "JWT_ALGORITHM_UNSUPPORTED");
-        requireCheck(typeof header.kid === "string" && header.kid.length > 0, "JWT_KID_MISSING");
+        requireCheck(header.kid === undefined || (typeof header.kid === "string" && header.kid.length > 0), "JWT_KID_INVALID");
+        if (header.kid === undefined) log("INFO", "JWT kid absent; checking compatible JWKS keys");
         requireCheck(header.crit === undefined && header.b64 !== false, "JWT_HEADER_UNSUPPORTED");
         log("OK", "JWT header validated");
         requireCheck(new URL(JWKS_URL).protocol === "https:", "JWKS_HTTPS_REQUIRED");
         log("INFO", "Fetching JWKS signing keys");
         const jwks = await axios.get(JWKS_URL, { timeout: 10000, maxRedirects: 0 });
         requireCheck(Array.isArray(jwks.data?.keys), "JWKS_INVALID_RESPONSE");
-        const key = jwks.data.keys.find(k => k.kid === header.kid && k.kty === "RSA" && (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256"));
-        requireCheck(!!key, "JWT_SIGNING_KEY_NOT_FOUND");
-        let valid;
-        try {
-            valid = crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), crypto.createPublicKey({key, format: "jwk"}), Buffer.from(parts[2], "base64url"));
-        } catch (_) {
-            requireCheck(false, "JWT_SIGNATURE_CHECK_ERROR");
-        }
+        const candidates = jwks.data.keys.filter(k =>
+            k && k.kty === "RSA" &&
+            (!k.use || k.use === "sig") &&
+            (!k.alg || k.alg === "RS256") &&
+            (k.key_ops === undefined || (Array.isArray(k.key_ops) && k.key_ops.includes("verify"))) &&
+            (header.kid === undefined || k.kid === header.kid)
+        );
+        log("INFO", `Compatible signing keys: ${candidates.length}`);
+        requireCheck(candidates.length > 0, "JWT_SIGNING_KEY_NOT_FOUND");
+        const valid = candidates.some(key => {
+            try {
+                return crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), crypto.createPublicKey({key, format: "jwk"}), Buffer.from(parts[2], "base64url"));
+            } catch (_) {
+                return false;
+            }
+        });
         requireCheck(valid, "JWT_SIGNATURE_INVALID");
         log("OK", "JWT signature validated");
         const claims = parsePart(parts[1], "INVALID_JWT_PAYLOAD");
