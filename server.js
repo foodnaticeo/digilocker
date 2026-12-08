@@ -271,6 +271,7 @@ app.post("/digilocker/start", authenticate, (req, res) => {
             sessionId,
             returnUrl,
             last3,
+            startedAt: Math.floor(Date.now() / 1000),
             uid: req.user.uid,
             verifier,
             nonce,
@@ -297,6 +298,8 @@ app.post("/digilocker/start", authenticate, (req, res) => {
         url.searchParams.set("acr", "aadhaar");
         url.searchParams.set("nonce", nonce);
         url.searchParams.set("purpose", "verification");
+        url.searchParams.set("prompt", "login");
+        url.searchParams.set("max_age", "0");
 
         log("SUCCESS", "Authorization URL generated");
 
@@ -323,7 +326,7 @@ app.post("/digilocker/start", authenticate, (req, res) => {
 
 function callbackPage(res, success, returnUrl) {
     if (returnUrl && /^foodnatipartner:\/\/digilocker\/return\?dl_session=[a-f0-9-]{36}$/.test(returnUrl)) {
-        return res.status(200).send('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"></head><body style="font:16px sans-serif;text-align:center;padding:48px"><a href="' + returnUrl + '" style="display:inline-block;padding:16px;background:#e82b65;color:white;border-radius:12px;text-decoration:none">Return to Foodnati</a></body></html>');
+        return res.redirect(303, returnUrl);
     }
     if (returnUrl) return res.redirect(303, returnUrl);
 
@@ -517,6 +520,7 @@ app.get("/digilocker/callback", async (req, res) => {
         const masked = claims.masked_aadhaar;
         const fullName = typeof claims.given_name === "string" ? claims.given_name.trim() : "";
         requireCheck(typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked), "AADHAAR_CLAIM_MISSING");
+        requireCheck(Number.isFinite(claims.auth_time) && claims.auth_time >= session.startedAt - 5 && claims.auth_time <= now + 60, "FRESH_AUTH_REQUIRED");
         requireCheck(masked.slice(-3) === session.last3, "AADHAAR_LAST3_MISMATCH");
         requireCheck(fullName.length > 0 && fullName.length <= 200, "PROFILE_NAME_MISSING");
         requireCheck(claims.acr === undefined || claims.acr === "aadhaar", "AADHAAR_ACR_MISMATCH");
