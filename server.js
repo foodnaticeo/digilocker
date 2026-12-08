@@ -246,7 +246,7 @@ app.post("/digilocker/start", authenticate, (req, res) => {
             const candidate = new URL(req.body.returnUrl);
             if (candidate.origin !== "https://cezoo.co.in" || candidate.username || candidate.password || candidate.pathname.startsWith("/digilocker/")) return res.status(400).json({success:false,error:"INVALID_RETURN_URL"});
             candidate.searchParams.set("dl_return", "1");
-            returnUrl = candidate.href;
+            returnUrl = req.body.androidReturn === true ? "foodnatipartner://digilocker/return" : candidate.href;
         }
         const state = crypto.randomBytes(32)
             .toString("hex");
@@ -316,6 +316,9 @@ app.post("/digilocker/start", authenticate, (req, res) => {
 // ==========================================
 
 function callbackPage(res, success, returnUrl) {
+    if (returnUrl === "foodnatipartner://digilocker/return") {
+        return res.status(200).send('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"></head><body style="font:16px sans-serif;text-align:center;padding:48px"><a href="foodnatipartner://digilocker/return" style="display:inline-block;padding:16px;background:#e82b65;color:white;border-radius:12px;text-decoration:none">Return to Foodnati</a></body></html>');
+    }
     if (returnUrl) return res.redirect(303, returnUrl);
 
     const title = success
