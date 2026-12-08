@@ -1,0 +1,590 @@
+import express from "express";
+import axios from "axios";
+import cors from "cors";
+import dotenv from "dotenv";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import crypto from "node:crypto";
+import admin from "firebase-admin";
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.set("trust proxy", 1);
+app.use(helmet());
+app.use(express.json({ limit: "20kb" }));
+
+app.use(cors({
+    origin: "https://cezoo.co.in",
+    methods: ["GET", "POST"],
+    allowedHeaders: ["Content-Type", "Authorization"]
+}));
+
+app.use(rateLimit({
+    windowMs: 60 * 1000,
+    max: 60
+}));
+
+app.use((req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+});
+
+// ==========================================
+// DEBUGGING
+// ==========================================
+
+function log(type, message) {
+    console.log(
+        `[${new Date().toISOString()}] [${type}] ${message}`
+    );
+}
+
+function safeError(error) {
+    const code = error.response?.data?.error || error.code;
+
+    return {
+        status: error.response?.status || null,
+        code: typeof code === "string" &&
+              /^[a-zA-Z0-9_.-]{1,80}$/.test(code)
+            ? code
+            : "UNKNOWN_ERROR"
+    };
+}
+
+// ==========================================
+// CONFIGURATION
+// ==========================================
+
+const required = [
+    "DIGILOCKER_CLIENT_ID",
+    "DIGILOCKER_CLIENT_SECRET",
+    "DIGILOCKER_REDIRECT_URI",
+    "DIGILOCKER_AUTHORIZE_URL",
+    "DIGILOCKER_TOKEN_URL",
+    "DIGILOCKER_DOCUMENTS_URL",
+    "FIREBASE_SERVICE_ACCOUNT"
+];
+
+const missing = required.filter(
+    key => !process.env[key]?.trim()
+);
+
+console.log("\n====================================");
+console.log(" FOODNATI DIGILOCKER SERVER");
+console.log("====================================");
+
+required.forEach(key => {
+    if (process.env[key]?.trim()) {
+        log("OK", `${key} configured`);
+    } else {
+        log("MISSING", `${key} not configured`);
+    }
+});
+
+const CLIENT_ID = process.env.DIGILOCKER_CLIENT_ID;
+const CLIENT_SECRET = process.env.DIGILOCKER_CLIENT_SECRET;
+const REDIRECT_URI = process.env.DIGILOCKER_REDIRECT_URI;
+
+const AUTHORIZE_URL = process.env.DIGILOCKER_AUTHORIZE_URL;
+const TOKEN_URL = process.env.DIGILOCKER_TOKEN_URL;
+const DOCUMENTS_URL = process.env.DIGILOCKER_DOCUMENTS_URL;
+
+const TOKEN_AUTH_METHOD =
+    process.env.DIGILOCKER_TOKEN_AUTH_METHOD ||
+    "client_secret_post";
+
+let firebaseReady = false;
+
+// ==========================================
+// FIREBASE
+// ==========================================
+
+try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+
+        const serviceAccount = JSON.parse(
+            process.env.FIREBASE_SERVICE_ACCOUNT
+        );
+
+        admin.initializeApp({
+            credential: admin.credential.cert(serviceAccount)
+        });
+
+        firebaseReady = true;
+
+        log("OK", "Firebase Admin initialized");
+
+    } else {
+        log("MISSING", "Firebase service account");
+    }
+} catch {
+    log("ERROR", "Firebase initialization failed");
+}
+
+// ==========================================
+// TEMPORARY OAUTH SESSIONS
+// ==========================================
+
+const sessions = new Map();
+const results = new Map();
+
+const SESSION_TTL = 10 * 60 * 1000;
+
+setInterval(() => {
+    const now = Date.now();
+
+    for (const [key, value] of sessions) {
+        if (value.expiresAt < now) sessions.delete(key);
+    }
+
+    for (const [key, value] of results) {
+        if (value.expiresAt < now) results.delete(key);
+    }
+}, 60000).unref();
+
+// ==========================================
+// FIREBASE AUTHENTICATION
+// ==========================================
+
+async function authenticate(req, res, next) {
+
+    if (!firebaseReady) {
+        return res.status(503).json({
+            success: false,
+            error: "FIREBASE_NOT_CONFIGURED"
+        });
+    }
+
+    try {
+        const header = req.headers.authorization || "";
+
+        if (!header.startsWith("Bearer ")) {
+            return res.status(401).json({
+                success: false,
+                error: "AUTH_TOKEN_MISSING"
+            });
+        }
+
+        req.user = await admin.auth().verifyIdToken(
+            header.slice(7),
+            true
+        );
+
+        next();
+
+    } catch {
+        log("ERROR", "Firebase authentication failed");
+
+        res.status(401).json({
+            success: false,
+            error: "INVALID_AUTH_TOKEN"
+        });
+    }
+}
+
+// ==========================================
+// SERVER HEALTH
+// ==========================================
+
+app.get("/", (req, res) => {
+
+    res.json({
+        service: "Foodnati DigiLocker API",
+        server: "RUNNING",
+        firebase: firebaseReady ? "READY" : "NOT_READY",
+        configuration: missing.length
+            ? "INCOMPLETE"
+            : "CONFIGURED",
+        missing,
+        oauthTested: false,
+        time: new Date().toISOString()
+    });
+
+});
+
+// ==========================================
+// HEALTH CHECK
+// ==========================================
+
+app.get("/health", (req, res) => {
+
+    const ready = missing.length === 0 && firebaseReady;
+
+    res.status(ready ? 200 : 503).json({
+        success: ready,
+        status: ready ? "CONFIGURED" : "NOT_READY",
+        missing
+    });
+
+});
+
+// ==========================================
+// START DIGILOCKER VERIFICATION
+// ==========================================
+
+app.post("/digilocker/start", authenticate, (req, res) => {
+
+    log("INFO", "DigiLocker authorization requested");
+
+    if (missing.length) {
+        return res.status(503).json({
+            success: false,
+            error: "CONFIGURATION_MISSING",
+            missing
+        });
+    }
+
+    try {
+
+        const state = crypto.randomBytes(32)
+            .toString("hex");
+
+        const verifier = crypto.randomBytes(48)
+            .toString("base64url");
+
+        const challenge = crypto
+            .createHash("sha256")
+            .update(verifier)
+            .digest("base64url");
+
+        const sessionId = crypto.randomUUID();
+
+        sessions.set(state, {
+            sessionId,
+            uid: req.user.uid,
+            verifier,
+            expiresAt: Date.now() + SESSION_TTL
+        });
+
+        results.set(sessionId, {
+            uid: req.user.uid,
+            status: "pending",
+            verified: false,
+            expiresAt: Date.now() + SESSION_TTL
+        });
+
+        const url = new URL(AUTHORIZE_URL);
+
+        url.searchParams.set("response_type", "code");
+        url.searchParams.set("client_id", CLIENT_ID);
+        url.searchParams.set("redirect_uri", REDIRECT_URI);
+        url.searchParams.set("state", state);
+        url.searchParams.set("code_challenge", challenge);
+        url.searchParams.set("code_challenge_method", "S256");
+
+        if (process.env.DIGILOCKER_SCOPE) {
+            url.searchParams.set(
+                "scope",
+                process.env.DIGILOCKER_SCOPE
+            );
+        }
+
+        log("SUCCESS", "Authorization URL generated");
+
+        res.json({
+            success: true,
+            sessionId,
+            authorizationUrl: url.toString()
+        });
+
+    } catch {
+        log("ERROR", "Unable to create authorization URL");
+
+        res.status(500).json({
+            success: false,
+            error: "AUTHORIZATION_START_FAILED"
+        });
+    }
+
+});
+
+// ==========================================
+// CALLBACK RESPONSE
+// ==========================================
+
+function callbackPage(res, success) {
+
+    const title = success
+        ? "DigiLocker Connected"
+        : "Verification Unsuccessful";
+
+    const message = success
+        ? "Document access completed. Return to Foodnati to continue."
+        : "Please return to Foodnati and try again.";
+
+    res.status(success ? 200 : 400).send(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta name="viewport"
+                  content="width=device-width, initial-scale=1">
+            <title>${title}</title>
+        </head>
+        <body>
+            <main>
+                <h2>${title}</h2>
+                <p>${message}</p>
+                <p>You can close this page.</p>
+            </main>
+        </body>
+        </html>
+    `);
+}
+
+// ==========================================
+// DIGILOCKER CALLBACK
+// ==========================================
+
+app.get("/digilocker/callback", async (req, res) => {
+
+    log("INFO", "DigiLocker callback received");
+
+    const { code, state, error } = req.query;
+
+    const session = typeof state === "string"
+        ? sessions.get(state)
+        : null;
+
+    if (!session || session.expiresAt < Date.now()) {
+
+        log("ERROR", "Invalid or expired OAuth state");
+
+        return callbackPage(res, false);
+    }
+
+    sessions.delete(state);
+
+    const result = results.get(session.sessionId);
+
+    if (!result) {
+        return callbackPage(res, false);
+    }
+
+    if (error || typeof code !== "string" || !code) {
+
+        result.status = "cancelled";
+        result.verified = false;
+
+        log("WARNING", "Authorization denied or code missing");
+
+        return callbackPage(res, false);
+    }
+
+    try {
+
+        // ==================================
+        // EXCHANGE CODE FOR ACCESS TOKEN
+        // ==================================
+
+        log("INFO", "Requesting DigiLocker access token");
+
+        const params = new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            redirect_uri: REDIRECT_URI,
+            code_verifier: session.verifier
+        });
+
+        const config = {
+            timeout: 20000,
+            maxRedirects: 0,
+            headers: {
+                "Content-Type":
+                    "application/x-www-form-urlencoded"
+            }
+        };
+
+        if (TOKEN_AUTH_METHOD === "client_secret_basic") {
+
+            config.auth = {
+                username: CLIENT_ID,
+                password: CLIENT_SECRET
+            };
+
+        } else if (
+            TOKEN_AUTH_METHOD === "client_secret_post"
+        ) {
+
+            params.set("client_id", CLIENT_ID);
+            params.set("client_secret", CLIENT_SECRET);
+
+        } else {
+            throw new Error("Unsupported token auth method");
+        }
+
+        const tokenResponse = await axios.post(
+            TOKEN_URL,
+            params.toString(),
+            config
+        );
+
+        const accessToken = tokenResponse.data?.access_token;
+
+        if (!accessToken) {
+
+            log("ERROR", "Access token missing");
+
+            result.status = "token_missing";
+
+            return callbackPage(res, false);
+        }
+
+        log("SUCCESS", "Access token received");
+
+        // ==================================
+        // FETCH ISSUED DOCUMENTS
+        // ==================================
+
+        log("INFO", "Fetching issued documents");
+
+        const documentsResponse = await axios.get(
+            DOCUMENTS_URL,
+            {
+                timeout: 20000,
+                maxRedirects: 0,
+                headers: {
+                    Authorization: `Bearer ${accessToken}`
+                }
+            }
+        );
+
+        const documents = documentsResponse.data?.items;
+
+        if (!Array.isArray(documents)) {
+
+            log("ERROR", "Invalid documents response");
+
+            result.status = "invalid_documents_response";
+
+            return callbackPage(res, false);
+        }
+
+        log(
+            "SUCCESS",
+            `Issued documents received: ${documents.length}`
+        );
+
+        // Document availability is NOT identity verification.
+
+        result.status = "documents_received";
+        result.verified = false;
+        result.documentCount = documents.length;
+
+        log(
+            "WARNING",
+            "Aadhaar identity matching is not configured"
+        );
+
+        return callbackPage(res, true);
+
+    } catch (error) {
+
+        const details = safeError(error);
+
+        log(
+            "ERROR",
+            `DigiLocker API failed | HTTP: ${
+                details.status || "N/A"
+            } | Code: ${details.code}`
+        );
+
+        result.status = "failed";
+        result.verified = false;
+        result.error = details.code;
+
+        return callbackPage(res, false);
+    }
+
+});
+
+// ==========================================
+// CHECK VERIFICATION STATUS
+// ==========================================
+
+app.get(
+    "/digilocker/status/:sessionId",
+    authenticate,
+    (req, res) => {
+
+        const result = results.get(req.params.sessionId);
+
+        if (
+            !result ||
+            result.uid !== req.user.uid ||
+            result.expiresAt < Date.now()
+        ) {
+            return res.status(404).json({
+                success: false,
+                verified: false,
+                error: "SESSION_NOT_FOUND"
+            });
+        }
+
+        res.json({
+            success: true,
+            status: result.status,
+            verified: result.verified === true,
+            documentCount: result.documentCount || 0,
+            error: result.error || null
+        });
+
+    }
+);
+
+// ==========================================
+// ROUTE NOT FOUND
+// ==========================================
+
+app.use((req, res) => {
+
+    res.status(404).json({
+        success: false,
+        error: "ROUTE_NOT_FOUND"
+    });
+
+});
+
+// ==========================================
+// GLOBAL ERROR HANDLER
+// ==========================================
+
+app.use((error, req, res, next) => {
+
+    log("ERROR", "Unhandled server request error");
+
+    res.status(500).json({
+        success: false,
+        error: "INTERNAL_SERVER_ERROR"
+    });
+
+});
+
+// ==========================================
+// START SERVER
+// ==========================================
+
+app.listen(PORT, "0.0.0.0", () => {
+
+    log("SUCCESS", `Server running on port ${PORT}`);
+
+    if (!missing.length && firebaseReady) {
+
+        log("OK", "Required configuration available");
+
+        log(
+            "INFO",
+            "Live DigiLocker authorization not yet tested"
+        );
+
+    } else {
+
+        log("WARNING", "Server configuration incomplete");
+
+        log("MISSING", missing.join(", ") || "Firebase");
+
+    }
+
+});
