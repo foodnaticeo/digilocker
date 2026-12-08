@@ -64,7 +64,8 @@ const required = [
     "DIGILOCKER_REDIRECT_URI",
     "DIGILOCKER_AUTHORIZE_URL",
     "DIGILOCKER_TOKEN_URL",
-    "DIGILOCKER_DOCUMENTS_URL",
+    "DIGILOCKER_JWKS_URL",
+    "DIGILOCKER_ISSUER",
     "FIREBASE_SERVICE_ACCOUNT"
 ];
 
@@ -90,7 +91,8 @@ const REDIRECT_URI = process.env.DIGILOCKER_REDIRECT_URI;
 
 const AUTHORIZE_URL = process.env.DIGILOCKER_AUTHORIZE_URL;
 const TOKEN_URL = process.env.DIGILOCKER_TOKEN_URL;
-const DOCUMENTS_URL = process.env.DIGILOCKER_DOCUMENTS_URL;
+const JWKS_URL = process.env.DIGILOCKER_JWKS_URL;
+const ISSUER = process.env.DIGILOCKER_ISSUER;
 
 const TOKEN_AUTH_METHOD =
     process.env.DIGILOCKER_TOKEN_AUTH_METHOD ||
@@ -251,11 +253,13 @@ app.post("/digilocker/start", authenticate, (req, res) => {
             .digest("base64url");
 
         const sessionId = crypto.randomUUID();
+        const nonce = crypto.randomBytes(32).toString("hex");
 
         sessions.set(state, {
             sessionId,
             uid: req.user.uid,
             verifier,
+            nonce,
             expiresAt: Date.now() + SESSION_TTL
         });
 
@@ -275,12 +279,10 @@ app.post("/digilocker/start", authenticate, (req, res) => {
         url.searchParams.set("code_challenge", challenge);
         url.searchParams.set("code_challenge_method", "S256");
 
-        if (process.env.DIGILOCKER_SCOPE) {
-            url.searchParams.set(
-                "scope",
-                process.env.DIGILOCKER_SCOPE
-            );
-        }
+        url.searchParams.set("scope", process.env.DIGILOCKER_SCOPE || "openid");
+        url.searchParams.set("acr", "aadhaar");
+        url.searchParams.set("nonce", nonce);
+        url.searchParams.set("purpose", "verification");
 
         log("SUCCESS", "Authorization URL generated");
 
@@ -312,8 +314,8 @@ function callbackPage(res, success) {
         : "Verification Unsuccessful";
 
     const message = success
-        ? "Document access completed. Return to Foodnati to continue."
-        : "Please return to Foodnati and try again.";
+        ? "Return to Foodnati to continue."
+        : "Aadhaar verification is not complete. Please return to Foodnati.";
 
     res.status(success ? 200 : 400).send(`
         <!DOCTYPE html>
@@ -421,64 +423,38 @@ app.get("/digilocker/callback", async (req, res) => {
             config
         );
 
-        const accessToken = tokenResponse.data?.access_token;
-
-        if (!accessToken) {
-
-            log("ERROR", "Access token missing");
-
-            result.status = "token_missing";
-
+        const idToken = tokenResponse.data?.id_token;
+        if (typeof idToken !== "string") {
+            result.status = "id_token_missing";
             return callbackPage(res, false);
         }
-
-        log("SUCCESS", "Access token received");
-
-        // ==================================
-        // FETCH ISSUED DOCUMENTS
-        // ==================================
-
-        log("INFO", "Fetching issued documents");
-
-        const documentsResponse = await axios.get(
-            DOCUMENTS_URL,
-            {
-                timeout: 20000,
-                maxRedirects: 0,
-                headers: {
-                    Authorization: `Bearer ${accessToken}`
-                }
-            }
-        );
-
-        const documents = documentsResponse.data?.items;
-
-        if (!Array.isArray(documents)) {
-
-            log("ERROR", "Invalid documents response");
-
-            result.status = "invalid_documents_response";
-
-            return callbackPage(res, false);
+        log("INFO", "Validating ID token signature and claims");
+        const parts = idToken.split(".");
+        if (parts.length !== 3) throw new Error("Invalid JWT");
+        const header = JSON.parse(Buffer.from(parts[0], "base64url"));
+        if (header.alg !== "RS256" || typeof header.kid !== "string") {
+            throw new Error("Unsupported JWT header");
         }
-
-        log(
-            "SUCCESS",
-            `Issued documents received: ${documents.length}`
-        );
-
-        // Document availability is NOT identity verification.
-
-        result.status = "documents_received";
+        if (new URL(JWKS_URL).protocol !== "https:") throw new Error("HTTPS required");
+        const jwks = await axios.get(JWKS_URL, { timeout: 10000, maxRedirects: 0 });
+        const key = jwks.data?.keys?.find(k => k.kid === header.kid && k.kty === "RSA" && (!k.use || k.use === "sig") && (!k.alg || k.alg === "RS256"));
+        if (!key) throw new Error("Signing key missing");
+        const valid = crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), crypto.createPublicKey({key, format: "jwk"}), Buffer.from(parts[2], "base64url"));
+        if (!valid) throw new Error("Invalid signature");
+        const claims = JSON.parse(Buffer.from(parts[1], "base64url"));
+        const now = Math.floor(Date.now() / 1000);
+        const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+        if (claims.iss !== ISSUER || !audiences.includes(CLIENT_ID) || (audiences.length > 1 && claims.azp !== CLIENT_ID) || (claims.azp && claims.azp !== CLIENT_ID) || !Number.isFinite(claims.exp) || claims.exp <= now || !Number.isFinite(claims.iat) || claims.iat > now + 60 || (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > now)) || claims.nonce !== session.nonce || typeof claims.sub !== "string" || !claims.sub) {
+            throw new Error("Invalid ID token claims");
+        }
+        // A signed masked Aadhaar claim is not a full Aadhaar number match.
+        const masked = claims.masked_aadhaar;
+        result.status = typeof masked === "string" && /^[xX*]{8}\d{4}$/.test(masked)
+            ? "aadhaar_claim_received" : "aadhaar_claim_missing";
         result.verified = false;
-        result.documentCount = documents.length;
-
-        log(
-            "WARNING",
-            "Aadhaar identity matching is not configured"
-        );
-
-        return callbackPage(res, true);
+        log("INFO", `Identity response status: ${result.status}`);
+        // Fail closed until approved identity matching and server-side onboarding enforcement exist.
+        return callbackPage(res, false);
 
     } catch (error) {
 
