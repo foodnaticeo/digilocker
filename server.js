@@ -104,6 +104,20 @@ const TOKEN_AUTH_METHOD =
     process.env.DIGILOCKER_TOKEN_AUTH_METHOD ||
     "client_secret_post";
 
+function debugConfig(stage) {
+    log("DEBUG", JSON.stringify({stage, client_id: CLIENT_ID,
+        client_id_length: CLIENT_ID?.length || 0,
+        client_id_extra_whitespace: CLIENT_ID !== CLIENT_ID?.trim(),
+        client_secret_configured: !!CLIENT_SECRET,
+        client_secret_length: CLIENT_SECRET?.length || 0,
+        client_secret_extra_whitespace: CLIENT_SECRET !== CLIENT_SECRET?.trim(),
+        redirect_uri: REDIRECT_URI, authorize_url: AUTHORIZE_URL,
+        token_url: TOKEN_URL, jwks_url: JWKS_URL, issuer: ISSUER,
+        scope: process.env.DIGILOCKER_SCOPE || "openid",
+        token_auth_method: TOKEN_AUTH_METHOD}));
+}
+debugConfig("startup");
+
 let firebaseReady = false;
 
 // ==========================================
@@ -308,6 +322,8 @@ app.post("/digilocker/start", authenticate, (req, res) => {
         url.searchParams.set("max_age", "0");
 
         log("SUCCESS", "Authorization URL generated");
+        debugConfig("authorize");
+        log("DEBUG", JSON.stringify({client_id_sent: url.searchParams.get("client_id"), redirect_uri_sent: url.searchParams.get("redirect_uri"), scope_sent: url.searchParams.get("scope"), response_type: url.searchParams.get("response_type"), acr: url.searchParams.get("acr"), pkce_method: url.searchParams.get("code_challenge_method")}));
 
         res.json({
             success: true,
@@ -372,6 +388,7 @@ app.get("/digilocker/callback", async (req, res) => {
     log("INFO", "DigiLocker callback received");
 
     const { code, state, error } = req.query;
+    log("DEBUG", JSON.stringify({callback_path: req.path, code_present: typeof code === "string" && !!code, state_present: typeof state === "string" && !!state, provider_error_present: !!error}));
 
     const session = typeof state === "string"
         ? sessions.get(state)
@@ -445,6 +462,8 @@ app.get("/digilocker/callback", async (req, res) => {
             throw new Error("Unsupported token auth method");
         }
 
+        debugConfig("token_exchange");
+        log("DEBUG", JSON.stringify({method: "POST", content_type: config.headers["Content-Type"], grant_type: params.get("grant_type"), client_id_sent: config.auth?.username || params.get("client_id"), redirect_uri_sent: params.get("redirect_uri"), parameter_names: [...params.keys()], basic_auth_used: !!config.auth, code_present: !!params.get("code"), verifier_present: !!params.get("code_verifier")}));
         const tokenResponse = await axios.post(
             TOKEN_URL,
             params.toString(),
@@ -452,6 +471,7 @@ app.get("/digilocker/callback", async (req, res) => {
         );
 
         log("OK", "Token endpoint responded successfully");
+        log("DEBUG", JSON.stringify({token_http_status: tokenResponse.status, access_token_present: !!tokenResponse.data?.access_token, id_token_present: !!tokenResponse.data?.id_token, token_type: tokenResponse.data?.token_type === "Bearer" ? "Bearer" : "OTHER"}));
         const idToken = tokenResponse.data?.id_token;
         function requireCheck(condition, code) {
             if (!condition) {
