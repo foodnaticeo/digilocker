@@ -43,7 +43,13 @@ function log(type, message) {
 }
 
 function safeError(error) {
-    const code = error.code || error.response?.data?.error;
+    const providerCode = error.response?.data?.error;
+    const code = (typeof providerCode === "string" ? providerCode : null) || error.code;
+    const authHeader = error.response?.headers?.["www-authenticate"] || "";
+    const authError = typeof authHeader === "string" ? authHeader.match(/\berror="([a-zA-Z0-9_.-]{1,80})"/)?.[1] : null;
+    if (error.response) {
+        log("DEBUG", `Provider HTTP: ${error.response.status} | OAuth error: ${typeof providerCode === "string" && /^[a-zA-Z0-9_.-]{1,80}$/.test(providerCode) ? providerCode : "NOT_PROVIDED"} | Auth error: ${authError || "NOT_PROVIDED"}`);
+    }
 
     return {
         status: error.response?.status || null,
