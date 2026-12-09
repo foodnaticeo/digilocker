@@ -17,7 +17,7 @@ app.use(helmet());
 app.use(express.json({ limit: "20kb" }));
 
 app.use(cors({
-    origin: "https://cezoo.co.in",
+    origin: "https://delivery.foodnati.com",
     methods: ["GET", "POST"],
     allowedHeaders: ["Content-Type", "Authorization"]
 }));
@@ -244,7 +244,7 @@ app.post("/digilocker/start", authenticate, (req, res) => {
         let returnUrl = null;
         if (typeof req.body?.returnUrl === "string") {
             const candidate = new URL(req.body.returnUrl);
-            if (candidate.origin !== "https://cezoo.co.in" || candidate.username || candidate.password || candidate.pathname.startsWith("/digilocker/")) return res.status(400).json({success:false,error:"INVALID_RETURN_URL"});
+            if (candidate.origin !== "https://delivery.foodnati.com" || candidate.username || candidate.password || candidate.pathname.startsWith("/digilocker/")) return res.status(400).json({success:false,error:"INVALID_RETURN_URL"});
             candidate.searchParams.set("dl_return", "1");
             returnUrl = req.body.androidReturn === true ? "foodnatipartner://digilocker/return" : candidate.href;
         }
